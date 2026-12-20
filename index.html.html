@@ -1,0 +1,410 @@
+<!DOCTYPE html>
+<html lang="en">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1, viewport-fit=cover">
+<title>Spark – dating app</title>
+<link rel="preconnect" href="https://fonts.googleapis.com">
+<link href="https://fonts.googleapis.com/css2?family=Bricolage+Grotesque:wght@400;600;800&display=swap" rel="stylesheet">
+<script src="https://cdn.jsdelivr.net/npm/@supabase/supabase-js@2.45.4/dist/umd/supabase.min.js"></script>
+
+<!--
+=====================================================================
+ SPARK – single-file dating app (swipe, match, chat)
+ Stack (all free): Supabase (auth, DB, storage, realtime) + GitHub Pages
+
+ STEP 1 – Supabase > SQL Editor > paste ALL of this, press Run
+ ---------------------------------------------------------------------
+ create table profiles (
+   id uuid primary key references auth.users on delete cascade,
+   name text not null, age int not null check (age >= 18),
+   gender text not null, interested_in text not null,
+   bio text default '', photo_url text,
+   created_at timestamptz default now()
+ );
+ create table swipes (
+   swiper uuid references profiles(id) on delete cascade,
+   target uuid references profiles(id) on delete cascade,
+   liked boolean not null, created_at timestamptz default now(),
+   primary key (swiper, target)
+ );
+ create table matches (
+   id uuid primary key default gen_random_uuid(),
+   user_a uuid references profiles(id) on delete cascade,
+   user_b uuid references profiles(id) on delete cascade,
+   created_at timestamptz default now(),
+   unique (user_a, user_b)
+ );
+ create table messages (
+   id bigint generated always as identity primary key,
+   match_id uuid references matches(id) on delete cascade,
+   sender uuid references profiles(id) on delete cascade,
+   body text not null check (length(body) between 1 and 1000),
+   created_at timestamptz default now()
+ );
+
+ -- auto-create a match when two people like each other
+ create function make_match() returns trigger language plpgsql security definer as $$
+ begin
+   if new.liked and exists (select 1 from swipes
+       where swiper = new.target and target = new.swiper and liked) then
+     insert into matches (user_a, user_b)
+     values (case when new.swiper < new.target then new.swiper else new.target end,
+             case when new.swiper < new.target then new.target else new.swiper end)
+     on conflict do nothing;
+   end if;
+   return new;
+ end $$;
+ create trigger on_swipe after insert on swipes for each row execute function make_match();
+
+ -- security (Row Level Security)
+ alter table profiles enable row level security;
+ alter table swipes   enable row level security;
+ alter table matches  enable row level security;
+ alter table messages enable row level security;
+
+ create policy "profiles readable" on profiles for select to authenticated using (true);
+ create policy "profile insert own" on profiles for insert to authenticated with check (id = auth.uid());
+ create policy "profile update own" on profiles for update to authenticated using (id = auth.uid());
+ create policy "swipe insert own" on swipes for insert to authenticated with check (swiper = auth.uid());
+ create policy "swipe read own"   on swipes for select to authenticated using (swiper = auth.uid());
+ create policy "match read own"   on matches for select to authenticated
+   using (auth.uid() in (user_a, user_b));
+ create policy "msg read"  on messages for select to authenticated using (
+   exists (select 1 from matches m where m.id = match_id and auth.uid() in (m.user_a, m.user_b)));
+ create policy "msg send"  on messages for insert to authenticated with check (
+   sender = auth.uid() and exists (select 1 from matches m
+     where m.id = match_id and auth.uid() in (m.user_a, m.user_b)));
+
+ -- photo storage
+ insert into storage.buckets (id, name, public) values ('photos', 'photos', true);
+ create policy "photo read" on storage.objects for select using (bucket_id = 'photos');
+ create policy "photo upload own" on storage.objects for insert to authenticated
+   with check (bucket_id = 'photos' and (storage.foldername(name))[1] = auth.uid()::text);
+
+ -- live chat + live match updates
+ alter publication supabase_realtime add table messages;
+ alter publication supabase_realtime add table matches;
+ ---------------------------------------------------------------------
+ STEP 2 – Supabase > Project Settings > API: copy "Project URL" and the
+          "anon public" key into the two constants below.
+          (Auth > Providers > Email > turn off "Confirm email" while testing.)
+ STEP 3 – Test locally: open this file in a browser, or push to GitHub and
+          enable Settings > Pages (free hosting).
+ NOTE   – The anon key is safe to publish; Row Level Security protects data.
+=====================================================================
+-->
+
+<style>
+:root{
+  --ink:#1d1340; --ink2:#5b5278; --paper:#f4f1fa; --card:#ffffff;
+  --line:#e2dcef; --rose:#ef3f6b; --gold:#ffb81f; --ok:#1fa971;
+  --r:18px;
+}
+@media (prefers-color-scheme:dark){
+  :root{--ink:#f2eefc; --ink2:#a99fc7; --paper:#150e2e; --card:#21183f; --line:#33295a;}
+}
+*{box-sizing:border-box;margin:0}
+html,body{height:100%}
+body{font-family:'Bricolage Grotesque',system-ui,sans-serif;background:var(--paper);color:var(--ink);
+  padding-top:env(safe-area-inset-top,0);padding-bottom:env(safe-area-inset-bottom,0);overscroll-behavior:none}
+#app{max-width:480px;height:100%;margin:0 auto;display:flex;flex-direction:column;position:relative}
+button,input,select,textarea{font:inherit;color:inherit}
+button{cursor:pointer;border:0}
+:focus-visible{outline:3px solid var(--gold);outline-offset:2px}
+.screen{flex:1;overflow:auto;padding:20px}
+.brand{font-weight:800;font-size:34px;letter-spacing:-1px}
+.brand b{color:var(--rose)}
+.muted{color:var(--ink2)}
+form{display:grid;gap:12px;margin-top:18px}
+label{display:grid;gap:5px;font-weight:600;font-size:14px}
+input,select,textarea{background:var(--card);border:1.5px solid var(--line);border-radius:12px;padding:12px;width:100%}
+textarea{min-height:80px;resize:vertical}
+.btn{background:var(--rose);color:#fff;font-weight:800;padding:14px;border-radius:14px;width:100%}
+.btn.alt{background:transparent;color:var(--ink);border:1.5px solid var(--line)}
+.msg{font-size:14px;min-height:18px;color:var(--rose)}
+nav{display:flex;border-top:1px solid var(--line);background:var(--card)}
+nav button{flex:1;padding:14px 0;background:none;font-weight:600;color:var(--ink2)}
+nav button.on{color:var(--rose);box-shadow:inset 0 3px 0 var(--rose)}
+/* swipe deck */
+.deck{position:relative;flex:1;margin:14px 16px 0;min-height:0}
+.card{position:absolute;inset:0;border-radius:24px;background:#2a2150 center/cover no-repeat;
+  overflow:hidden;touch-action:none;user-select:none;box-shadow:0 10px 30px rgba(20,10,60,.25)}
+.card.back{transform:scale(.95) translateY(10px);filter:brightness(.8)}
+.card .info{position:absolute;left:0;right:0;bottom:0;padding:60px 18px 18px;color:#fff;
+  background:linear-gradient(transparent,rgba(15,8,45,.9))}
+.card h2{font-size:28px;font-weight:800}
+.card p{opacity:.9;margin-top:4px}
+.stamp{position:absolute;top:28px;font-weight:800;font-size:30px;border:4px solid;border-radius:10px;
+  padding:2px 12px;opacity:0;transform:rotate(-12deg)}
+.stamp.like{left:20px;color:var(--ok)} .stamp.nope{right:20px;color:var(--rose);transform:rotate(12deg)}
+.actions{display:flex;justify-content:center;gap:28px;padding:16px}
+.round{width:64px;height:64px;border-radius:50%;background:var(--card);font-size:28px;
+  box-shadow:0 4px 14px rgba(20,10,60,.18)}
+.empty{margin:auto;text-align:center;padding:30px}
+.empty h3{font-size:22px;margin-bottom:6px}
+/* lists */
+.row{display:flex;gap:12px;align-items:center;padding:12px;border-radius:14px;background:var(--card);
+  margin-bottom:10px;width:100%;text-align:left}
+.av{width:52px;height:52px;border-radius:50%;background:#2a2150 center/cover;flex:none}
+.row b{display:block}
+/* chat */
+.chathead{display:flex;align-items:center;gap:10px;padding:12px 16px;border-bottom:1px solid var(--line)}
+.chathead button{background:none;font-size:22px;color:var(--ink)}
+.msgs{flex:1;overflow:auto;padding:14px;display:flex;flex-direction:column;gap:6px}
+.bub{max-width:78%;padding:9px 13px;border-radius:16px;background:var(--card);overflow-wrap:anywhere}
+.bub.me{align-self:flex-end;background:var(--rose);color:#fff}
+.sendbar{display:flex;gap:8px;padding:10px 12px;border-top:1px solid var(--line)}
+.sendbar button{background:var(--rose);color:#fff;font-weight:800;border-radius:12px;padding:0 18px}
+.modal{position:absolute;inset:0;background:rgba(20,10,60,.85);display:flex;flex-direction:column;
+  align-items:center;justify-content:center;gap:14px;color:#fff;text-align:center;padding:30px;z-index:5}
+.modal h1{font-size:42px;font-weight:800;color:var(--gold)}
+.modal .btn{max-width:260px}
+@media (prefers-reduced-motion:reduce){*{transition:none!important}}
+</style>
+</head>
+<body>
+<div id="app"></div>
+
+<script>
+/* ---------- CONFIG ---------- */
+const SUPABASE_URL = 'YOUR_SUPABASE_PROJECT_URL';
+const SUPABASE_KEY = 'YOUR_SUPABASE_ANON_KEY';
+
+/* ---------- STATE ---------- */
+const sb = supabase.createClient(SUPABASE_URL, SUPABASE_KEY);
+let me = null, profile = null, deck = [], tab = 'discover', chan = null;
+const $app = document.getElementById('app');
+const esc = s => String(s ?? '').replace(/[&<>"']/g, c => ({'&':'&amp;','<':'&lt;','>':'&gt;','"':'&quot;',"'":'&#39;'}[c]));
+const bg = u => u ? `style="background-image:url('${esc(u)}')"` : '';
+
+/* ---------- BOOT ---------- */
+sb.auth.onAuthStateChange((_e, session) => { me = session?.user ?? null; boot(); });
+(async () => { const { data } = await sb.auth.getSession(); me = data.session?.user ?? null; boot(); })();
+
+let booting = false;
+async function boot() {
+  if (booting) return; booting = true;
+  try {
+    if (!me) return authView();
+    const { data } = await sb.from('profiles').select('*').eq('id', me.id).maybeSingle();
+    profile = data;
+    if (!profile) return profileView(true);
+    shell();
+  } finally { booting = false; }
+}
+
+/* ---------- AUTH ---------- */
+function authView() {
+  $app.innerHTML = `<div class="screen">
+    <div class="brand" style="margin-top:8vh">Spar<b>k</b></div>
+    <p class="muted">Swipe, match, talk.</p>
+    <form id="f">
+      <label>Email<input name="email" type="email" required autocomplete="email"></label>
+      <label>Password<input name="pw" type="password" minlength="6" required autocomplete="current-password"></label>
+      <div class="msg" id="m"></div>
+      <button class="btn" data-a="in">Log in</button>
+      <button class="btn alt" data-a="up" type="button">Create account</button>
+    </form></div>`;
+  const f = document.getElementById('f'), m = document.getElementById('m');
+  const go = async kind => {
+    m.textContent = '';
+    const cred = { email: f.email.value, password: f.pw.value };
+    const { error, data } = kind === 'up' ? await sb.auth.signUp(cred) : await sb.auth.signInWithPassword(cred);
+    if (error) m.textContent = error.message;
+    else if (kind === 'up' && !data.session) m.textContent = 'Check your email to confirm, then log in.';
+  };
+  f.onsubmit = e => { e.preventDefault(); go('in'); };
+  f.querySelector('[data-a=up]').onclick = () => go('up');
+}
+
+/* ---------- PROFILE ---------- */
+function profileView(isNew) {
+  const p = profile || {};
+  $app.innerHTML = `<div class="screen">
+    <div class="brand">${isNew ? 'Set up your profile' : 'Your profile'}</div>
+    <form id="f">
+      <label>First name<input name="name" required maxlength="30" value="${esc(p.name)}"></label>
+      <label>Age (18+)<input name="age" type="number" min="18" max="99" required value="${esc(p.age)}"></label>
+      <label>I am<select name="gender">${['man','woman','other'].map(g=>`<option ${p.gender===g?'selected':''}>${g}</option>`).join('')}</select></label>
+      <label>Show me<select name="int">${['man','woman','everyone'].map(g=>`<option ${p.interested_in===g?'selected':''}>${g}</option>`).join('')}</select></label>
+      <label>About me<textarea name="bio" maxlength="300">${esc(p.bio)}</textarea></label>
+      <label>Photo<input name="photo" type="file" accept="image/*" ${p.photo_url ? '' : 'required'}></label>
+      <div class="msg" id="m"></div>
+      <button class="btn">Save profile</button>
+      ${isNew ? '' : '<button class="btn alt" type="button" id="back">Cancel</button>'}
+    </form></div>`;
+  const f = document.getElementById('f'), m = document.getElementById('m');
+  if (!isNew) document.getElementById('back').onclick = shell;
+  f.onsubmit = async e => {
+    e.preventDefault(); m.textContent = 'Saving…';
+    let photo_url = p.photo_url || null;
+    const file = f.photo.files[0];
+    if (file) {
+      if (file.size > 5e6) return m.textContent = 'Photo must be under 5 MB.';
+      const path = `${me.id}/${Date.now()}.${(file.name.split('.').pop() || 'jpg').toLowerCase()}`;
+      const up = await sb.storage.from('photos').upload(path, file, { upsert: true });
+      if (up.error) return m.textContent = up.error.message;
+      photo_url = sb.storage.from('photos').getPublicUrl(path).data.publicUrl;
+    }
+    const row = { id: me.id, name: f.name.value.trim(), age: +f.age.value, gender: f.gender.value,
+      interested_in: f.int.value, bio: f.bio.value.trim(), photo_url };
+    const { error } = await sb.from('profiles').upsert(row);
+    if (error) return m.textContent = error.message;
+    profile = row; tab = 'discover'; shell();
+  };
+}
+
+/* ---------- SHELL + TABS ---------- */
+function shell() {
+  leaveChat();
+  $app.innerHTML = `<div id="view" style="flex:1;display:flex;flex-direction:column;min-height:0"></div>
+    <nav>${[['discover','Discover'],['matches','Matches'],['me','Me']].map(([k,l]) =>
+      `<button data-t="${k}" class="${tab===k?'on':''}">${l}</button>`).join('')}</nav>`;
+  $app.querySelectorAll('nav button').forEach(b => b.onclick = () => { tab = b.dataset.t; shell(); });
+  if (tab === 'discover') discover();
+  else if (tab === 'matches') matchesView();
+  else meView();
+}
+const view = () => document.getElementById('view');
+
+function meView() {
+  view().innerHTML = `<div class="screen">
+    <div class="card" style="position:relative;height:55vh;${profile.photo_url?`background-image:url('${esc(profile.photo_url)}')`:''}">
+      <div class="info"><h2>${esc(profile.name)}, ${profile.age}</h2><p>${esc(profile.bio)}</p></div></div>
+    <div style="display:grid;gap:10px;margin-top:16px">
+      <button class="btn" id="e">Edit profile</button>
+      <button class="btn alt" id="o">Log out</button></div></div>`;
+  document.getElementById('e').onclick = () => profileView(false);
+  document.getElementById('o').onclick = () => sb.auth.signOut();
+}
+
+/* ---------- DISCOVER (swipe) ---------- */
+async function discover() {
+  view().innerHTML = `<div class="empty muted">Finding people…</div>`;
+  const { data: sw } = await sb.from('swipes').select('target').eq('swiper', me.id);
+  const ids = [me.id, ...(sw || []).map(x => x.target)];
+  let q = sb.from('profiles').select('*').not('id', 'in', `(${ids.join(',')})`).limit(30);
+  if (profile.interested_in !== 'everyone') q = q.eq('gender', profile.interested_in);
+  const { data, error } = await q;
+  if (error) return view().innerHTML = `<div class="empty"><h3>Could not load</h3><p class="muted">${esc(error.message)}</p></div>`;
+  deck = data || [];
+  drawDeck();
+}
+
+function drawDeck() {
+  if (!deck.length) {
+    view().innerHTML = `<div class="empty"><h3>You are all caught up</h3>
+      <p class="muted">No new profiles right now. Check back soon.</p>
+      <button class="btn alt" id="r" style="margin-top:14px">Refresh</button></div>`;
+    return document.getElementById('r').onclick = discover;
+  }
+  const mk = (p, cls) => `<div class="card ${cls}" ${bg(p.photo_url)} data-id="${p.id}">
+    <div class="stamp like">LIKE</div><div class="stamp nope">NOPE</div>
+    <div class="info"><h2>${esc(p.name)}, ${p.age}</h2><p>${esc(p.bio)}</p></div></div>`;
+  view().innerHTML = `<div class="deck">${deck[1] ? mk(deck[1], 'back') : ''}${mk(deck[0], 'top')}</div>
+    <div class="actions">
+      <button class="round" id="no" aria-label="Pass">✕</button>
+      <button class="round" id="yes" aria-label="Like" style="color:var(--rose)">♥</button></div>`;
+  document.getElementById('no').onclick = () => fling(false);
+  document.getElementById('yes').onclick = () => fling(true);
+  dragify(view().querySelector('.card.top'));
+}
+
+function dragify(el) {
+  let sx = 0, dx = 0, on = false;
+  const L = el.querySelector('.like'), N = el.querySelector('.nope');
+  el.onpointerdown = e => { on = true; sx = e.clientX; el.setPointerCapture(e.pointerId); el.style.transition = 'none'; };
+  el.onpointermove = e => {
+    if (!on) return; dx = e.clientX - sx;
+    el.style.transform = `translateX(${dx}px) rotate(${dx / 18}deg)`;
+    L.style.opacity = Math.max(0, dx / 100); N.style.opacity = Math.max(0, -dx / 100);
+  };
+  el.onpointerup = () => {
+    if (!on) return; on = false;
+    if (Math.abs(dx) > 110) fling(dx > 0);
+    else { el.style.transition = 'transform .2s'; el.style.transform = ''; L.style.opacity = N.style.opacity = 0; }
+    dx = 0;
+  };
+}
+
+let busy = false;
+async function fling(liked) {
+  if (busy || !deck.length) return; busy = true;
+  const p = deck.shift(), el = view().querySelector('.card.top');
+  if (el) { el.style.transition = 'transform .25s, opacity .25s';
+    el.style.transform = `translateX(${liked ? 600 : -600}px) rotate(${liked ? 25 : -25}deg)`; el.style.opacity = 0; }
+  const { error } = await sb.from('swipes').insert({ swiper: me.id, target: p.id, liked });
+  await new Promise(r => setTimeout(r, 220));
+  busy = false;
+  if (!error && liked) {
+    const { data } = await sb.from('matches').select('id')
+      .or(`and(user_a.eq.${me.id},user_b.eq.${p.id}),and(user_a.eq.${p.id},user_b.eq.${me.id})`).maybeSingle();
+    if (data) { drawDeck(); return matchModal(p, data.id); }
+  }
+  drawDeck();
+}
+
+function matchModal(p, matchId) {
+  const d = document.createElement('div'); d.className = 'modal';
+  d.innerHTML = `<h1>It is a match!</h1><div class="av" style="width:110px;height:110px;background-image:url('${esc(p.photo_url || '')}')"></div>
+    <p>You and ${esc(p.name)} like each other.</p>
+    <button class="btn" id="c">Say hello</button><button class="btn alt" id="k" style="color:#fff">Keep swiping</button>`;
+  $app.appendChild(d);
+  d.querySelector('#k').onclick = () => d.remove();
+  d.querySelector('#c').onclick = () => { d.remove(); openChat(matchId, p); };
+}
+
+/* ---------- MATCHES ---------- */
+async function matchesView() {
+  view().innerHTML = `<div class="screen"><div class="brand">Matches</div><div id="l" style="margin-top:16px" class="muted">Loading…</div></div>`;
+  const { data: ms } = await sb.from('matches').select('*')
+    .or(`user_a.eq.${me.id},user_b.eq.${me.id}`).order('created_at', { ascending: false });
+  const l = document.getElementById('l');
+  if (!ms?.length) return l.innerHTML = '<p>No matches yet. Keep swiping on Discover.</p>';
+  const others = ms.map(m => m.user_a === me.id ? m.user_b : m.user_a);
+  const { data: ps } = await sb.from('profiles').select('*').in('id', others);
+  const byId = Object.fromEntries((ps || []).map(p => [p.id, p]));
+  l.className = ''; l.innerHTML = '';
+  ms.forEach((m, i) => {
+    const p = byId[others[i]]; if (!p) return;
+    const b = document.createElement('button'); b.className = 'row';
+    b.innerHTML = `<span class="av" ${bg(p.photo_url)}></span><span><b>${esc(p.name)}, ${p.age}</b><span class="muted">Tap to chat</span></span>`;
+    b.onclick = () => openChat(m.id, p);
+    l.appendChild(b);
+  });
+}
+
+/* ---------- CHAT (realtime) ---------- */
+function leaveChat() { if (chan) { sb.removeChannel(chan); chan = null; } }
+
+async function openChat(matchId, other) {
+  leaveChat();
+  $app.innerHTML = `<div class="chathead"><button id="b" aria-label="Back">←</button>
+      <span class="av" style="width:38px;height:38px" ${bg(other.photo_url)}></span><b>${esc(other.name)}</b></div>
+    <div class="msgs" id="ms"></div>
+    <form class="sendbar" id="sf"><input id="t" placeholder="Type a message" maxlength="1000" autocomplete="off">
+      <button>Send</button></form>`;
+  const box = document.getElementById('ms'), seen = new Set();
+  const add = m => {
+    if (seen.has(m.id)) return; seen.add(m.id);
+    const d = document.createElement('div'); d.className = 'bub' + (m.sender === me.id ? ' me' : '');
+    d.textContent = m.body; box.appendChild(d); box.scrollTop = box.scrollHeight;
+  };
+  document.getElementById('b').onclick = () => { tab = 'matches'; shell(); };
+  const { data } = await sb.from('messages').select('*').eq('match_id', matchId).order('created_at');
+  (data || []).forEach(add);
+  chan = sb.channel('chat-' + matchId).on('postgres_changes',
+    { event: 'INSERT', schema: 'public', table: 'messages', filter: `match_id=eq.${matchId}` },
+    p => add(p.new)).subscribe();
+  document.getElementById('sf').onsubmit = async e => {
+    e.preventDefault();
+    const t = document.getElementById('t'), body = t.value.trim();
+    if (!body) return; t.value = '';
+    const { data: row, error } = await sb.from('messages').insert({ match_id: matchId, sender: me.id, body }).select().single();
+    if (error) { t.value = body; alert(error.message); } else add(row);
+  };
+}
+</script>
+</body>
+</html>
